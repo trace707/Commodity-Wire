@@ -2,13 +2,16 @@ name: Headline feed
 
 # Keeps data/headlines.json fresh on the `data` branch, which the site reads.
 #
-# GitHub will not start a scheduled workflow more often than every 5 minutes
-# (and is often late), so instead of one short run per fetch, each run stays
-# alive for ~55 minutes and fetches once a minute. The schedule just makes sure
-# a new run is always queued to take over when the current one ends.
+# GitHub's scheduler is unreliable for frequent jobs: in practice it started this
+# workflow only every 8-11 hours. So each run stays alive for ~5h50m fetching once
+# a minute, and shortly before it ends it starts its own successor with a
+# workflow_dispatch (which then waits in the concurrency queue and takes over
+# the moment this run finishes). The schedule is only a backstop that restarts
+# the chain if it ever breaks. Extra runs never overlap: the concurrency group
+# keeps at most one waiting behind the active run.
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "7 */2 * * *"
   workflow_dispatch:
   push:
     branches: [main]
@@ -16,6 +19,7 @@ on:
 
 permissions:
   contents: write
+  actions: write     # to start the next run
 
 concurrency:
   group: wire
@@ -24,7 +28,7 @@ concurrency:
 jobs:
   feed:
     runs-on: ubuntu-latest
-    timeout-minutes: 65
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -44,14 +48,21 @@ jobs:
       - name: Fetch every minute
         env:
           WIRE_OUT: out/headlines.json
+          GH_TOKEN: ${{ github.token }}
         run: |
           cd out
           git config user.name "wire-bot"
           git config user.email "wire-bot@users.noreply.github.com"
           cd ..
           first="--all"
-          end=$((SECONDS + 55 * 60))
+          end=$((SECONDS + 350 * 60))
+          handoff=$((end - 5 * 60))
+          queued=""
           while [ $SECONDS -lt $end ]; do
+            if [ -z "$queued" ] && [ $SECONDS -ge $handoff ]; then
+              # queue the successor; it starts as soon as this run ends
+              gh workflow run wire.yml -R "${{ github.repository }}" --ref "${{ github.ref_name }}" && queued=1 || echo "could not queue next run, will retry"
+            fi
             started=$SECONDS
             node scripts/fetch.mjs $first || echo "fetch failed, will retry"
             first=""
